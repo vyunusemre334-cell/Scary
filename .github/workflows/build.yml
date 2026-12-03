@@ -1,0 +1,167 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GODOT_VERSION: "4.3"
+  GODOT_RELEASE: "stable"
+  EXPORT_PRESET: "Android"
+  APK_NAME: "ScaryTeacher-Rico-debug.apk"
+
+defaults:
+  run:
+    working-directory: game
+
+jobs:
+  build-android:
+    name: Godot 4.3 - debug APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unzip project
+        working-directory: ${{ github.workspace }}
+        run: |
+          ZIP=$(ls -1 *.zip | head -n 1)
+          echo "Zip: $ZIP"
+          rm -rf game _extract
+          mkdir -p _extract
+          unzip -q "$ZIP" -d _extract
+          PG=$(find _extract -name project.godot -not -path "*/.godot/*" | head -n 1)
+          test -n "$PG" || { echo "::error::project.godot bulunamadi"; exit 1; }
+          mv "$(dirname "$PG")" game
+          rm -rf _extract
+          ls -la game
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "build-tools;34.0.0" "platforms;android-34" "cmake;3.10.2.4988404" "ndk;23.2.8568313"
+
+      - name: Download Godot (headless editor)
+        run: |
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-${GODOT_RELEASE}/Godot_v${GODOT_VERSION}-${GODOT_RELEASE}_linux.x86_64.zip" -O godot.zip
+          unzip -q godot.zip
+          sudo mv "Godot_v${GODOT_VERSION}-${GODOT_RELEASE}_linux.x86_64" /usr/local/bin/godot
+          sudo chmod +x /usr/local/bin/godot
+          rm -f godot.zip
+          godot --version
+
+      - name: Restore export templates cache
+        id: templates-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/godot/export_templates
+          key: godot-export-templates-${{ env.GODOT_VERSION }}-${{ env.GODOT_RELEASE }}
+
+      - name: Download export templates
+        if: steps.templates-cache.outputs.cache-hit != 'true'
+        run: |
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-${GODOT_RELEASE}/Godot_v${GODOT_VERSION}-${GODOT_RELEASE}_export_templates.tpz" -O templates.tpz
+          mkdir -p tpl ~/.local/share/godot/export_templates
+          unzip -q templates.tpz -d tpl
+          rm -rf ~/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE}
+          mv tpl/templates ~/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE}
+          rm -rf tpl templates.tpz
+
+      - name: Prepare Android build template
+        run: |
+          TEMPLATES="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE}"
+          unzip -q -o "$TEMPLATES/android_source.zip" "libs/*" -d android/build/
+          echo -n "${GODOT_VERSION}.${GODOT_RELEASE}" > android/.build_version
+          chmod +x android/build/gradlew
+          ls -la android/build/libs/debug android/build/libs/release
+
+      - name: Create debug keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$HOME/debug.keystore" \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Configure Godot editor settings
+        run: |
+          mkdir -p ~/.config/godot
+          {
+            echo '[gd_resource type="EditorSettings" format=3]'
+            echo ''
+            echo '[resource]'
+            echo "export/android/android_sdk_path = \"${ANDROID_HOME}\""
+            echo "export/android/java_sdk_path = \"${JAVA_HOME}\""
+            echo "export/android/debug_keystore = \"${HOME}/debug.keystore\""
+            echo 'export/android/debug_keystore_user = "androiddebugkey"'
+            echo 'export/android/debug_keystore_pass = "android"'
+            echo 'export/android/force_system_user = false'
+            echo 'export/android/shutdown_adb_on_exit = true'
+          } > ~/.config/godot/editor_settings-4.3.tres
+          cat ~/.config/godot/editor_settings-4.3.tres
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('game/android/build/**/*.gradle', 'game/android/build/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Import project resources
+        run: |
+          godot --headless --path . --import || true
+          ls -la .godot | head
+
+      - name: Validate GDScript
+        run: |
+          godot --headless --path . --quit-after 60 2>&1 | tee /tmp/godot_check.log
+          if grep -E "SCRIPT ERROR|Parse Error" /tmp/godot_check.log; then
+            echo "::error::GDScript hatasi bulundu"
+            exit 1
+          fi
+
+      - name: Export debug APK
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASS: android
+        run: |
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/debug.keystore"
+          mkdir -p build
+          godot --headless --verbose --path . --export-debug "${EXPORT_PRESET}" "build/${APK_NAME}"
+          ls -la build
+          test -s "build/${APK_NAME}"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScaryTeacher-Rico-debug-apk
+          path: game/build/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish APK to GitHub Release
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="apk-build-${{ github.run_number }}"
+          gh release create "$TAG" "game/build/${APK_NAME}" \
+            --title "Scary Teacher Rico - build ${{ github.run_number }}" \
+            --notes "Debug APK (Godot 4.3, arm64-v8a)"
