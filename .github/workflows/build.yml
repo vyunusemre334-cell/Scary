@@ -48,37 +48,24 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
+      - name: Setup Android SDK + packages
         uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 cmake;3.10.2.4988404 ndk;23.2.8568313"
 
-      - name: Install Android SDK packages
-        shell: bash
+      - name: Verify Android SDK
         run: |
-          set +e
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          echo "SDK_ROOT=$SDK_ROOT"
-          SDKM=$(command -v sdkmanager || find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n 1)
-          echo "sdkmanager: $SDKM"
-          test -n "$SDKM" || { echo "::error::sdkmanager bulunamadi"; exit 1; }
-          java -version
-
-          set +o pipefail
-          yes | "$SDKM" --sdk_root="$SDK_ROOT" --licenses
-
-          ok=0
-          for i in 1 2 3; do
-            "$SDKM" --sdk_root="$SDK_ROOT" --install \
-              "platform-tools" \
-              "build-tools;34.0.0" \
-              "platforms;android-34" \
-              "cmake;3.10.2.4988404" \
-              "ndk;23.2.8568313" && ok=1 && break
-            echo "Deneme $i basarisiz, 10 sn sonra tekrar..."
-            sleep 10
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          for d in platform-tools platforms/android-34 build-tools/34.0.0 cmake/3.10.2.4988404 ndk/23.2.8568313 cmdline-tools/latest; do
+            if [ -d "$ANDROID_HOME/$d" ]; then
+              echo "OK      $d"
+            else
+              echo "::error::EKSIK SDK paketi: $d"
+              MISSING=1
+            fi
           done
-          test "$ok" = 1 || { echo "::error::SDK paketleri kurulamadi"; exit 1; }
-
-          "$SDKM" --sdk_root="$SDK_ROOT" --list_installed
+          ls -la "$ANDROID_HOME"
+          test -z "$MISSING"
 
       - name: Download Godot (headless editor)
         run: |
@@ -150,27 +137,54 @@ jobs:
 
       - name: Import project resources
         run: |
-          godot --headless --path . --import || true
-          ls -la .godot | head
+          mkdir -p /tmp/logs
+          godot --headless --path . --import > /tmp/logs/import.log 2>&1 || true
+          echo "Import log satir sayisi: $(wc -l < /tmp/logs/import.log)"
+          grep -E "SCRIPT ERROR|Parse Error|ERROR:" /tmp/logs/import.log | head -40 || true
 
       - name: Validate GDScript
         run: |
-          godot --headless --path . --quit-after 60 2>&1 | tee /tmp/godot_check.log
-          if grep -E "SCRIPT ERROR|Parse Error" /tmp/godot_check.log; then
+          godot --headless --path . --quit-after 60 > /tmp/logs/validate.log 2>&1 || true
+          if grep -E "SCRIPT ERROR|Parse Error" /tmp/logs/validate.log; then
             echo "::error::GDScript hatasi bulundu"
             exit 1
           fi
+          echo "GDScript temiz"
 
       - name: Export debug APK
         env:
           GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
           GODOT_ANDROID_KEYSTORE_DEBUG_PASS: android
+          GRADLE_OPTS: "-Dorg.gradle.daemon=false -Xmx3g"
         run: |
           export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/debug.keystore"
           mkdir -p build
-          godot --headless --verbose --path . --export-debug "${EXPORT_PRESET}" "build/${APK_NAME}"
+          set +e
+          godot --headless --verbose --path . --export-debug "${EXPORT_PRESET}" "build/${APK_NAME}" > /tmp/logs/export.log 2>&1
+          CODE=$?
+          set -e
+          echo "Godot cikis kodu: $CODE"
+          echo "Export log satir sayisi: $(wc -l < /tmp/logs/export.log)"
+          if [ "$CODE" -ne 0 ] || [ ! -s "build/${APK_NAME}" ]; then
+            echo ""
+            echo "================ ERROR OZETI ================"
+            grep -n -E "ERROR|FAILED|What went wrong|Could not|error:|Exception|not found|Cannot|Unable|requires|SDK location" /tmp/logs/export.log | head -60 || true
+            echo "----------- LOGUN SON 60 SATIRI -----------"
+            tail -n 60 /tmp/logs/export.log
+            echo "============================================="
+            echo "::error::APK export basarisiz (ERROR OZETI yukarida)"
+            exit 1
+          fi
           ls -la build
-          test -s "build/${APK_NAME}"
+
+      - name: Upload full logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: /tmp/logs/*.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
