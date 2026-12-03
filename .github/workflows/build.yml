@@ -56,6 +56,9 @@ jobs:
       - name: Verify Android SDK
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          echo "JAVA_HOME=$JAVA_HOME"
+          MISSING=""
           for d in platform-tools platforms/android-34 build-tools/34.0.0 cmake/3.10.2.4988404 ndk/23.2.8568313 cmdline-tools/latest; do
             if [ -d "$ANDROID_HOME/$d" ]; then
               echo "OK      $d"
@@ -103,6 +106,7 @@ jobs:
 
       - name: Create debug keystore
         run: |
+          rm -f "$HOME/debug.keystore"
           keytool -genkeypair -v \
             -keystore "$HOME/debug.keystore" \
             -storepass android -alias androiddebugkey -keypass android \
@@ -111,20 +115,45 @@ jobs:
 
       - name: Configure Godot editor settings
         run: |
-          mkdir -p ~/.config/godot
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          test -n "$SDK" || { echo "::error::ANDROID_HOME bos"; exit 1; }
+          test -n "$JAVA_HOME" || { echo "::error::JAVA_HOME bos"; exit 1; }
+          CFG="${XDG_CONFIG_HOME:-$HOME/.config}/godot"
+          mkdir -p "$CFG"
           {
             echo '[gd_resource type="EditorSettings" format=3]'
             echo ''
             echo '[resource]'
-            echo "export/android/android_sdk_path = \"${ANDROID_HOME}\""
+            echo "export/android/android_sdk_path = \"${SDK}\""
             echo "export/android/java_sdk_path = \"${JAVA_HOME}\""
             echo "export/android/debug_keystore = \"${HOME}/debug.keystore\""
             echo 'export/android/debug_keystore_user = "androiddebugkey"'
             echo 'export/android/debug_keystore_pass = "android"'
             echo 'export/android/force_system_user = false'
             echo 'export/android/shutdown_adb_on_exit = true'
-          } > ~/.config/godot/editor_settings-4.3.tres
-          cat ~/.config/godot/editor_settings-4.3.tres
+          } > "$CFG/editor_settings-4.3.tres"
+          echo "Ayar dosyasi: $CFG/editor_settings-4.3.tres"
+          cat "$CFG/editor_settings-4.3.tres"
+
+      - name: Pre-export checks (Godot'un kontrol ettigi yollar)
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BAD=""
+          chk() { if [ -e "$1" ]; then echo "OK      $1"; else echo "::error::YOK: $1"; BAD=1; fi; }
+          chk "$SDK/platform-tools/adb"
+          chk "$SDK/build-tools/34.0.0/apksigner"
+          chk "$SDK/build-tools/34.0.0/zipalign"
+          chk "$SDK/cmdline-tools/latest/bin/sdkmanager"
+          chk "$SDK/platforms/android-34"
+          chk "$SDK/cmake/3.10.2.4988404"
+          chk "$JAVA_HOME/bin/javac"
+          chk "$HOME/debug.keystore"
+          chk "android/.build_version"
+          chk "android/build/build.gradle"
+          chk "android/build/libs/debug"
+          echo "build_version: $(cat android/.build_version)"
+          grep -n "gradle_build\|package/unique_name\|package/signed" export_presets.cfg
+          test -z "$BAD"
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -168,9 +197,12 @@ jobs:
           if [ "$CODE" -ne 0 ] || [ ! -s "build/${APK_NAME}" ]; then
             echo ""
             echo "================ ERROR OZETI ================"
+            echo "--- 'configuration errors' cevresi (eksiksiz) ---"
+            grep -n -B3 -A12 "configuration errors" /tmp/logs/export.log || true
+            echo "--- diger hata satirlari ---"
             grep -n -E "ERROR|FAILED|What went wrong|Could not|error:|Exception|not found|Cannot|Unable|requires|SDK location" /tmp/logs/export.log | head -60 || true
-            echo "----------- LOGUN SON 60 SATIRI -----------"
-            tail -n 60 /tmp/logs/export.log
+            echo "----------- LOGUN SON 40 SATIRI -----------"
+            tail -n 40 /tmp/logs/export.log
             echo "============================================="
             echo "::error::APK export basarisiz (ERROR OZETI yukarida)"
             exit 1
